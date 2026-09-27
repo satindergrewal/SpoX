@@ -2,7 +2,7 @@
 
 use crate::backends::UpstreamBody;
 use crate::config::UA;
-use crate::error::{Error, Result};
+use crate::error::{with_connect_hint, Error, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -191,7 +191,10 @@ pub fn post_json(
             );
             Err(Error::Http(code, v))
         }
-        Err(e) => Err(Error::Msg(format!("native post {path}: {e}"))),
+        Err(e) => Err(Error::Msg(format!(
+            "native post {path}: {}",
+            with_connect_hint(e.to_string())
+        ))),
     }
 }
 
@@ -233,7 +236,10 @@ pub fn get_json(
             );
             Err(Error::Http(code, v))
         }
-        Err(e) => Err(Error::Msg(format!("openai get: {e}"))),
+        Err(e) => Err(Error::Msg(format!(
+            "openai get: {}",
+            with_connect_hint(e.to_string())
+        ))),
     }
 }
 
@@ -295,8 +301,14 @@ pub fn list_models(
             )))
         }
         Err(e) => Err(Error::Msg(match models_err {
-            Some(m) => format!("{m}; Ollama tags also failed ({tags_url}): {e}"),
-            None => format!("model list failed for {base_url}: {e}"),
+            Some(m) => format!(
+                "{m}; Ollama tags also failed ({tags_url}): {}",
+                with_connect_hint(e.to_string())
+            ),
+            None => format!(
+                "model list failed for {base_url}: {}",
+                with_connect_hint(e.to_string())
+            ),
         })),
     }
 }

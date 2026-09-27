@@ -51,6 +51,21 @@ impl From<&str> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// macOS denies apps without Local Network permission any TCP connect to LAN
+/// hosts, surfacing as EHOSTUNREACH ("No route to host", os error 65) instead
+/// of a timeout — indistinguishable from a genuine routing failure. When a
+/// formatted transport error carries that signature, point at the actual fix.
+pub fn with_connect_hint(msg: String) -> String {
+    if msg.contains("os error 65") && msg.contains("No route to host") {
+        return format!(
+            "{msg} — if the host is on your LAN (e.g. 192.168.x.x), this is usually \
+             macOS Local Network permission: allow Spock in System Settings → \
+             Privacy & Security → Local Network, then restart Spock"
+        );
+    }
+    msg
+}
+
 pub fn anthropic_error(status: u16, err_type: &str, message: &str) -> (u16, serde_json::Value) {
     (
         status,
@@ -62,4 +77,27 @@ pub fn anthropic_error(status: u16, err_type: &str, message: &str) -> (u16, serd
             }
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_hint_appends_on_ehostunreach() {
+        let raw = "http://10.0.0.15:8080/v1/models: Connection Failed: \
+                   Connect error: No route to host (os error 65)"
+            .to_string();
+        let hinted = with_connect_hint(raw);
+        assert!(hinted.contains("Local Network"));
+        assert!(hinted.starts_with("http://"));
+    }
+
+    #[test]
+    fn connect_hint_passes_other_errors_through() {
+        let raw = "Connection Failed: Connect error: Connection refused (os error 61)".to_string();
+        assert_eq!(with_connect_hint(raw.clone()), raw);
+        let dns = "dns error: failed to lookup host".to_string();
+        assert_eq!(with_connect_hint(dns.clone()), dns);
+    }
 }
