@@ -10,3 +10,4 @@ __pycache__/
 auth.json
 *.icns
 !packaging/macos/AppIcon.icns
+start.sh

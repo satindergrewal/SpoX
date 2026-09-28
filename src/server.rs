@@ -779,7 +779,7 @@ fn handle_responses_inference(sock: &mut TcpStream, state: &AppState, body: Valu
             let adapter =
                 ChatSseToResponses::new(reader, custom_tools, client_model, input_estimate)
                     .with_namespaces(tool_namespaces);
-            pump_upstream_sse(sock, state, Box::new(adapter), "responses")
+            pump_upstream_sse(sock, state, Box::new(adapter), "responses", false)
         }
         Err(e) => write_responses_upstream_err(sock, state, e),
     }
@@ -874,7 +874,7 @@ fn handle_messages(
             Ok(UpstreamBody::Stream(reader)) => {
                 // Raw Anthropic SSE passthrough
                 write_sse_headers(sock)?;
-                pump_upstream_sse(sock, state, reader, "anthropic")
+                pump_upstream_sse(sock, state, reader, "anthropic", false)
             }
             Err(e) => write_upstream_err(sock, state, e),
         };
@@ -1026,8 +1026,9 @@ fn handle_kv_sessions(
         hint.session_id
     );
     match crate::kv_sessions::run_turn(state, be, &work, &hint, do_stream, n_predict) {
-        Ok((_master, UpstreamBody::Json(o))) => {
+        Ok((_master, UpstreamBody::Json(mut o))) => {
             if openai_wire {
+                mirror_reasoning_fields(&mut o);
                 write_json(sock, 200, &o)
             } else {
                 let resp = openai_to_anthropic(&o, &resolved.client_model, include_thinking);
@@ -1037,7 +1038,7 @@ fn handle_kv_sessions(
         Ok((_master, UpstreamBody::Stream(reader))) => {
             if openai_wire {
                 write_sse_headers(sock)?;
-                pump_upstream_sse(sock, state, reader, "kv-sessions")
+                pump_upstream_sse(sock, state, reader, "kv-sessions", openai_wire)
             } else {
                 let input_estimate = count_tokens_estimate(a);
                 stream_anthropic(
@@ -1497,42 +1498,157 @@ fn handle_openai(
         if stream_flag { "+stream" } else { "" }
     );
     match be.chat(&body, stream_flag, &state.oauth) {
-        Ok(UpstreamBody::Json(v)) => write_json(sock, 200, &v),
+        Ok(UpstreamBody::Json(mut v)) => {
+            mirror_reasoning_fields(&mut v);
+            write_json(sock, 200, &v)
+        }
         Ok(UpstreamBody::Stream(reader)) => {
             write_sse_headers(sock)?;
-            pump_upstream_sse(sock, state, reader, "openai")
+            pump_upstream_sse(sock, state, reader, "openai", true)
         }
         Err(e) => write_upstream_err(sock, state, e),
     }
 }
 
+/// Additive normalization for one OpenAI chat-completions response or stream
+/// chunk: any choice `message`/`delta` carrying `reasoning` (llama-server and
+/// patched-vLLM reasoning-parser builds) but not `reasoning_content`
+/// (z.ai/xAI/Kimi — the de-facto field OpenAI-compat clients read) gains a
+/// mirrored `reasoning_content` with the same value. Nothing is removed or
+/// overwritten, so readers of either spelling keep working. Returns true when
+/// the value changed.
+fn mirror_reasoning_fields(v: &mut Value) -> bool {
+    let Some(choices) = v.get_mut("choices").and_then(|c| c.as_array_mut()) else {
+        return false;
+    };
+    let mut changed = false;
+    for choice in choices.iter_mut() {
+        let Some(choice) = choice.as_object_mut() else {
+            continue;
+        };
+        for lane in ["delta", "message"] {
+            let Some(lane_obj) = choice.get_mut(lane).and_then(|d| d.as_object_mut()) else {
+                continue;
+            };
+            if lane_obj.contains_key("reasoning_content") {
+                continue;
+            }
+            let reasoning = lane_obj.get("reasoning").filter(|r| !r.is_null()).cloned();
+            if let Some(r) = reasoning {
+                lane_obj.insert("reasoning_content".into(), r);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// One SSE line (terminator stripped) → its rewritten form, or `None` to
+/// forward the original bytes untouched. Only `data:` lines whose payload
+/// parses as a chat-completions object are candidates; keepalives,
+/// `data: [DONE]` and unparseable payloads are never touched.
+fn rewrite_reasoning_line(line: &str) -> Option<String> {
+    let payload = line.strip_prefix("data:")?.trim();
+    if payload == "[DONE]" || !payload.contains("\"reasoning\"") {
+        return None;
+    }
+    let mut chunk: Value = serde_json::from_str(payload).ok()?;
+    if mirror_reasoning_fields(&mut chunk) {
+        Some(format!("data: {chunk}"))
+    } else {
+        None
+    }
+}
+
+/// Which side of [`pump_rewritten_sse`] failed: upstream read failures become
+/// a mid-stream SSE error event (raw-pump semantics), client-socket failures
+/// propagate — there is nobody left to tell.
+#[derive(Debug)]
+enum PumpErr {
+    Read(std::io::Error),
+    Write(std::io::Error),
+}
+
+/// JSON-aware SSE copy for lanes whose client speaks OpenAI chat-completions:
+/// every complete line is forwarded byte-identical unless it is a `data:`
+/// line whose chunk gains a mirrored field (see [`mirror_reasoning_fields`])
+/// — those are re-emitted with `reasoning_content` added. A trailing partial
+/// line at EOF is flushed verbatim, like the raw pump. Flushes per read batch
+/// so deltas stay live.
+fn pump_rewritten_sse(
+    reader: &mut dyn Read,
+    out: &mut dyn Write,
+) -> std::result::Result<(), PumpErr> {
+    let mut buf = [0u8; 8192];
+    let mut pending: Vec<u8> = Vec::with_capacity(buf.len() * 2);
+    loop {
+        let n = reader.read(&mut buf).map_err(PumpErr::Read)?;
+        if n == 0 {
+            if !pending.is_empty() {
+                out.write_all(&pending).map_err(PumpErr::Write)?;
+            }
+            return out.flush().map_err(PumpErr::Write);
+        }
+        pending.extend_from_slice(&buf[..n]);
+        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = pending.drain(0..=pos).collect();
+            let rewritten = std::str::from_utf8(&line[..line.len() - 1])
+                .ok()
+                .and_then(rewrite_reasoning_line);
+            match rewritten {
+                Some(new_line) => {
+                    out.write_all(new_line.as_bytes()).map_err(PumpErr::Write)?;
+                    out.write_all(b"\n").map_err(PumpErr::Write)?;
+                }
+                None => out.write_all(&line).map_err(PumpErr::Write)?,
+            }
+        }
+        out.flush().map_err(PumpErr::Write)?;
+    }
+}
+
 /// Copy an upstream SSE body to the client. A silent `Err(_) => break` here
 /// is what Grok Build reports as `reqwest error stream: error sending request`
-/// — the socket just dies with no error event.
+/// — the socket just dies with no error event. `mirror_reasoning` selects the
+/// JSON-aware copy for lanes whose client speaks OpenAI chat-completions; the
+/// Anthropic/Responses lanes pass bytes through untouched.
 fn pump_upstream_sse(
     sock: &mut TcpStream,
     state: &AppState,
     mut reader: Box<dyn Read + Send>,
     label: &str,
+    mirror_reasoning: bool,
 ) -> Result<()> {
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                sock.write_all(&buf[..n])?;
-                sock.flush()?;
-            }
-            Err(e) => {
-                let msg = format!("spock {label} stream: {e}");
-                eprintln!("  {msg}");
-                state.record_upstream_error(502, &msg);
-                let payload = json!({"error": {"message": msg, "type": "api_error"}});
-                if let Ok(s) = serde_json::to_string(&payload) {
-                    let _ = write!(sock, "data: {s}\n\n");
-                    let _ = sock.flush();
+    let copy: std::result::Result<(), PumpErr> = if mirror_reasoning {
+        pump_rewritten_sse(reader.as_mut(), sock)
+    } else {
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    if let Err(e) = sock.write_all(&buf[..n]).map_err(PumpErr::Write) {
+                        break Err(e);
+                    }
+                    if let Err(e) = sock.flush().map_err(PumpErr::Write) {
+                        break Err(e);
+                    }
                 }
-                break;
+                Err(e) => break Err(PumpErr::Read(e)),
+            }
+        }
+    };
+    match copy {
+        Ok(()) => {}
+        Err(PumpErr::Write(e)) => return Err(e.into()),
+        Err(PumpErr::Read(e)) => {
+            let msg = format!("spock {label} stream: {e}");
+            eprintln!("  {msg}");
+            state.record_upstream_error(502, &msg);
+            let payload = json!({"error": {"message": msg, "type": "api_error"}});
+            if let Ok(s) = serde_json::to_string(&payload) {
+                let _ = write!(sock, "data: {s}\n\n");
+                let _ = sock.flush();
             }
         }
     }
@@ -1756,6 +1872,109 @@ fn urlencoding_decode(s: &str) -> String {
         }
     }
     out
+}
+
+/// OpenAI-facing relay lanes mirror vLLM/llama-server `reasoning` into the
+/// de-facto `reasoning_content` field (and never strip the original), so
+/// clients like llama-webui that only read `reasoning_content` see thinking.
+#[cfg(test)]
+mod reasoning_mirror_tests {
+    use super::{mirror_reasoning_fields, pump_rewritten_sse, rewrite_reasoning_line};
+
+    #[test]
+    fn delta_reasoning_gains_reasoning_content_keeps_original() {
+        let mut chunk = serde_json::json!({"choices":[{"delta":{"reasoning":"x"}}]});
+        assert!(mirror_reasoning_fields(&mut chunk));
+        let delta = &chunk["choices"][0]["delta"];
+        assert_eq!(delta["reasoning_content"], "x");
+        assert_eq!(delta["reasoning"], "x");
+    }
+
+    #[test]
+    fn message_lane_mirrored_too() {
+        let mut resp = serde_json::json!({
+            "choices":[{"message":{"role":"assistant","reasoning":"thought","content":"ans"}}]
+        });
+        assert!(mirror_reasoning_fields(&mut resp));
+        let msg = &resp["choices"][0]["message"];
+        assert_eq!(msg["reasoning_content"], "thought");
+        assert_eq!(msg["reasoning"], "thought");
+        assert_eq!(msg["content"], "ans");
+    }
+
+    #[test]
+    fn existing_reasoning_content_never_overwritten() {
+        let mut chunk = serde_json::json!({
+            "choices":[{"delta":{"reasoning_content":"keep","reasoning":"other"}}]
+        });
+        assert!(!mirror_reasoning_fields(&mut chunk));
+        assert_eq!(chunk["choices"][0]["delta"]["reasoning_content"], "keep");
+    }
+
+    #[test]
+    fn null_reasoning_and_non_chunk_objects_ignored() {
+        let mut null_reasoning =
+            serde_json::json!({"choices":[{"delta":{"reasoning":null,"content":"hi"}}]});
+        assert!(!mirror_reasoning_fields(&mut null_reasoning));
+        let mut no_choices = serde_json::json!({"usage":{"prompt_tokens":1}});
+        assert!(!mirror_reasoning_fields(&mut no_choices));
+    }
+
+    #[test]
+    fn sse_reasoning_chunk_line_rewritten() {
+        let out = rewrite_reasoning_line(r#"data: {"choices":[{"delta":{"reasoning":"x"}}]}"#)
+            .expect("reasoning chunk must be rewritten");
+        assert!(out.contains(r#""reasoning_content":"x""#), "{out}");
+        assert!(out.contains(r#""reasoning":"x""#), "{out}");
+        assert!(out.starts_with("data: "));
+    }
+
+    #[test]
+    fn sse_unrelated_lines_untouched() {
+        assert!(rewrite_reasoning_line("data: [DONE]").is_none());
+        assert!(rewrite_reasoning_line(": keepalive").is_none());
+        assert!(
+            rewrite_reasoning_line(r#"data: {"choices":[{"delta":{"content":"hi"}}]}"#).is_none()
+        );
+        assert!(rewrite_reasoning_line("data: {broken json").is_none());
+        // reasoning_content already present, no `reasoning` key: no rewrite
+        assert!(rewrite_reasoning_line(
+            r#"data:{"choices":[{"delta":{"reasoning_content":"a"}}]}"#
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn pump_mirrors_chunks_and_preserves_framing() {
+        let upstream = concat!(
+            r#"data: {"choices":[{"delta":{"reasoning":"thi"}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"reasoning":"nk"}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"content":"ok"}}]}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+            r#"data: {"choices":[{"delta":{"content":"tail"}}"#,
+        );
+        let mut out = Vec::new();
+        pump_rewritten_sse(&mut upstream.as_bytes(), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(r#""reasoning_content":"thi""#), "{text}");
+        assert!(text.contains(r#""reasoning_content":"nk""#), "{text}");
+        // originals survive: readers of either spelling keep working
+        assert!(text.contains(r#""reasoning":"thi""#), "{text}");
+        // untouched lines are byte-identical, including framing and partial tail
+        assert!(
+            text.contains(r#"data: {"choices":[{"delta":{"content":"ok"}}]}"#),
+            "{text}"
+        );
+        assert!(text.contains("data: [DONE]"), "{text}");
+        assert!(
+            text.ends_with(r#"data: {"choices":[{"delta":{"content":"tail"}}"#),
+            "{text}"
+        );
+        assert_eq!(text.matches("\n\n").count(), 4, "{text}");
+    }
 }
 
 #[cfg(test)]

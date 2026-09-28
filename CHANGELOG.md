@@ -12,6 +12,9 @@ All notable changes to Spock are documented here.
 - `/v1/responses` gate splits: direct search (string input, search-tool-only) → shim; generation body (input item array) → translated inference — no real request falls through verbatim.
 - Vendor quirks shared by both OpenAI-shaped ingresses via one `sanitize_openai_ingress` (xAI stop/penalty drops; generic/Kimi `reasoning_effort:"none"` drops).
 
+### Fixed
+- **OpenAI chat-completions relay mirrors backend `reasoning` into the de-facto `reasoning_content`** — backends disagree on the thinking-delta field (z.ai/xAI/Kimi emit `reasoning_content`; llama-server and patched-vLLM reasoning-parser builds emit `reasoning`), and the client-facing relay passed chunks through verbatim, so OpenAI-compat clients reading only `reasoning_content` (llama-webui) silently showed no thinking. Additive mirror on both OpenAI-ingress lanes (generic + kv-sessions `openai_wire`), streaming via a JSON-aware SSE line rewriter (untouched lines stay byte-identical, per-batch flush keeps deltas live, upstream read failures still surface as the mid-stream error event, client write failures propagate) and non-streaming JSON before `write_json`. Existing `reasoning_content` is never overwritten and the original `reasoning` key survives — readers of either spelling keep working. Anthropic passthrough and `/v1/responses` lanes stay byte-verbatim (`/v1/responses` already parses both spellings via `UpstreamEvent::Thinking`). 7 new tests incl. the relay-chunk regression (`delta.reasoning` in → `reasoning_content` out); the serving Spock must restart to pick this up.
+
 ## [0.4.0] - 2026-09-18
 
 ### Added
